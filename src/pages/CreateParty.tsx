@@ -89,8 +89,11 @@ const CreateParty = () => {
     setSuccess(false);
 
     try {
-      const { data: { user: currentUser } } = await supabase.auth.getUser();
-      const activeUser = currentUser || user;
+      let activeUser = user;
+      if (!activeUser) {
+        const { data: { session } } = await supabase.auth.getSession();
+        activeUser = session?.user ?? null;
+      }
       if (!activeUser) throw new Error("User not authenticated");
 
       const { error: dbError } = await supabase

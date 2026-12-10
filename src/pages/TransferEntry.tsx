@@ -503,7 +503,7 @@ const TransferEntry = () => {
       } else {
         // Load left entries
         const mappedLeftEntries: LeftEntry[] = [];
-        const updatesToMake: Array<{ id: string; amount: number; final_amount: number }> = [];
+        const updatesToMake: Array<{ id: string; user_id: string; party_id: string; amount: number; final_amount: number }> = [];
 
         // Parse local storage edited list to check
         let cachedEdited: string[] = [];
@@ -532,6 +532,8 @@ const TransferEntry = () => {
               finalFinalAmount = liveFinalAmount;
               updatesToMake.push({
                 id: t.id,
+                user_id: user.id,
+                party_id: t.party_id,
                 amount: liveAmount,
                 final_amount: liveFinalAmount
               });
@@ -549,18 +551,23 @@ const TransferEntry = () => {
 
         setLeftEntries(sortLeftEntries(mappedLeftEntries));
 
-        // Perform any necessary auto-sync updates in the background (Supabase)
-        if (updatesToMake.length > 0 && !dbMissing) {
-          Promise.all(
-            updatesToMake.map(up =>
-              supabase
-                .from('transfer_entries')
-                .update({ amount: up.amount, final_amount: up.final_amount })
-                .eq('id', up.id)
-            )
-          ).catch(err => {
-            console.error('Error during auto-sync of left entries:', err);
-          });
+        // Perform auto-sync updates in a single batch request when multiple rows differ
+        if (updatesToMake.length === 1 && !dbMissing) {
+          const up = updatesToMake[0];
+          supabase
+            .from('transfer_entries')
+            .update({ amount: up.amount, final_amount: up.final_amount })
+            .eq('id', up.id)
+            .then(({ error }) => {
+              if (error) console.error('Error during auto-sync of left entry:', error);
+            });
+        } else if (updatesToMake.length > 1 && !dbMissing) {
+          supabase
+            .from('transfer_entries')
+            .upsert(updatesToMake, { onConflict: 'id' })
+            .then(({ error }) => {
+              if (error) console.error('Error during batch auto-sync of left entries:', error);
+            });
         }
 
         // Sync Saved Status from Supabase
@@ -666,7 +673,7 @@ const TransferEntry = () => {
 
   useEffect(() => {
     fetchData();
-  }, [user]);
+  }, [user?.id]);
 
   // Memoized derived data — prevents recomputation on unrelated renders
   const addedPartyIds = useMemo(
@@ -1105,16 +1112,27 @@ const TransferEntry = () => {
       });
       setLeftEntries(sortLeftEntries(updatedLeft));
 
-      if (!dbMissing) {
+      if (!dbMissing && user) {
         try {
-          await Promise.all(
-            updatedLeft.map(e =>
-              supabase
-                .from('transfer_entries')
-                .update({ final_amount: e.finalAmount })
-                .eq('id', e.id)
-            )
-          );
+          if (updatedLeft.length === 1) {
+            await supabase
+              .from('transfer_entries')
+              .update({ final_amount: updatedLeft[0].finalAmount })
+              .eq('id', updatedLeft[0].id);
+          } else {
+            await supabase
+              .from('transfer_entries')
+              .upsert(
+                updatedLeft.map(e => ({
+                  id: e.id,
+                  user_id: user.id,
+                  party_id: e.partyId,
+                  amount: e.amount,
+                  final_amount: e.finalAmount
+                })),
+                { onConflict: 'id' }
+              );
+          }
         } catch (err) {
           console.error('Error updating existing left entries with new rate:', err);
         }

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
   Users, 
@@ -35,7 +35,8 @@ const ITEMS_PER_PAGE = 10;
 
 const PartyReport = () => {
   const navigate = useNavigate();
-  const { isRegularUser } = useAuth();
+  const { user, isRegularUser } = useAuth();
+  const lastFetchedAtRef = useRef<number>(0);
   
   // Check if current user is Regular account
   const isLofferUser = isRegularUser;
@@ -211,49 +212,65 @@ const PartyReport = () => {
   };
 
   useEffect(() => {
+    if (!user?.id) return;
     fetchParties();
 
-    const partiesChannel = supabase.channel('party-report-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'parties' }, () => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchedAtRef.current > 20000) {
         fetchParties();
-      })
-      .subscribe();
-
-    const tnsChannel = supabase.channel('party-report-tns-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, () => {
-        fetchParties();
-      })
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(partiesChannel);
-      supabase.removeChannel(tnsChannel);
+      }
     };
-  }, []);
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [user?.id, isLofferUser]);
 
   const fetchParties = async () => {
+    if (!user?.id) return;
     try {
-      const { data, error } = await supabase
-        .from('parties')
-        .select(`
-          *,
-          transactions (
-            balance,
-            transaction_date,
-            created_at
-          )
-        `)
-        .order('party_name', { ascending: true })
-        .order('transaction_date', { foreignTable: 'transactions', ascending: false })
-        .order('created_at', { foreignTable: 'transactions', ascending: false })
-        .limit(1, { foreignTable: 'transactions' });
+      lastFetchedAtRef.current = Date.now();
+      const query = isLofferUser
+        ? supabase
+            .from('parties')
+            .select(`
+              id,
+              party_name,
+              sr_no,
+              phone,
+              status,
+              commission_type,
+              commission_rate,
+              monday_final,
+              system_type,
+              created_at,
+              transactions (
+                balance,
+                transaction_date,
+                created_at
+              )
+            `)
+            .eq('user_id', user.id)
+            .order('party_name', { ascending: true })
+            .order('transaction_date', { foreignTable: 'transactions', ascending: false })
+            .order('created_at', { foreignTable: 'transactions', ascending: false })
+            .limit(1, { foreignTable: 'transactions' })
+        : supabase
+            .from('parties')
+            .select('id, party_name, sr_no, phone, status, commission_type, commission_rate, monday_final, system_type, created_at')
+            .eq('user_id', user.id)
+            .order('party_name', { ascending: true });
+
+      const { data, error } = await query;
 
       if (error) throw error;
       const cleanData: Party[] = (data || []).map((p: any) => {
-        const tns = p.transactions as any[];
+        const tns = p.transactions as any[] | undefined;
         const bal = tns && tns.length > 0 ? tns[0].balance : 0;
+        const { transactions: _tns, ...partyFields } = p;
         return {
-          ...p,
+          ...partyFields,
           balance: bal
         };
       });
