@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   BarChart3,
   TrendingUp,
@@ -54,6 +54,7 @@ const ProfitLossReport = () => {
   const [endDate, setEndDate] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const ITEMS_PER_PAGE = 15;
+  const lastStatsFilterKeyRef = useRef<string | null>(null);
 
   // Search Debounce Effect
   useEffect(() => {
@@ -168,40 +169,56 @@ const ProfitLossReport = () => {
 
       setTransactions(rawTns);
 
-      // 3. Fetch aggregates and contributions matching the filters
-      const statsQ = buildFilteredQuery(activeParty.id, 'credit, debit, linked_transaction_id');
-      if (statsQ) {
-        const { data: allMatching, error: statsErr } = await statsQ;
+      // 3. Fetch aggregates and contributions only when filters change or manually refreshed
+      const filterKey = `${user.id}|${activeParty.id}|${startDate}|${endDate}|${debouncedSearch}`;
+      if (isSilent || lastStatsFilterKeyRef.current !== filterKey) {
+        const statsQ = buildFilteredQuery(activeParty.id, 'credit, debit, linked_transaction_id');
+        if (statsQ) {
+          const { data: allMatching, error: statsErr } = await statsQ;
 
-        if (!statsErr && allMatching) {
-          const matchingList = allMatching as any[];
-          const creditSum = matchingList.reduce((sum, t) => sum + t.credit, 0);
-          const debitSum = matchingList.reduce((sum, t) => sum + t.debit, 0);
-          setTotalEarned(creditSum);
-          setTotalPayout(debitSum);
+          if (!statsErr && allMatching) {
+            lastStatsFilterKeyRef.current = filterKey;
+            const matchingList = allMatching as any[];
+            const creditSum = matchingList.reduce((sum, t) => sum + t.credit, 0);
+            const debitSum = matchingList.reduce((sum, t) => sum + t.debit, 0);
+            setTotalEarned(creditSum);
+            setTotalPayout(debitSum);
 
-          // Get linked counterpart names to build the contributors chart
-          const allLinkedIds = matchingList.map(t => t.linked_transaction_id).filter(Boolean) as string[];
+            // Get linked counterpart names to build the contributors chart (chunked to avoid URL length limits)
+            const allLinkedIds = Array.from(new Set(matchingList.map(t => t.linked_transaction_id).filter(Boolean) as string[]));
 
-          if (allLinkedIds.length > 0) {
-            const { data: allPartners, error: partnersErr } = await supabase
-              .from('transactions')
-              .select('linked_transaction_id, parties(party_name, system_type)')
-              .in('linked_transaction_id', allLinkedIds)
-              .neq('party_id', activeParty.id);
+            if (allLinkedIds.length > 0) {
+              const chunkSize = 200;
+              const chunks: string[][] = [];
+              for (let i = 0; i < allLinkedIds.length; i += chunkSize) {
+                chunks.push(allLinkedIds.slice(i, i + chunkSize));
+              }
 
-            if (!partnersErr && allPartners) {
+              const partnerResults = await Promise.all(
+                chunks.map(chunk =>
+                  supabase
+                    .from('transactions')
+                    .select('linked_transaction_id, parties(party_name, system_type)')
+                    .in('linked_transaction_id', chunk)
+                    .neq('party_id', activeParty.id)
+                )
+              );
+
               const partnerMap = new Map<string, string>();
-              allPartners.forEach((p: any) => {
-                const pName = Array.isArray(p.parties)
-                  ? (p.parties[0] as any)?.party_name
-                  : (p.parties as any)?.party_name;
-                const sysType = Array.isArray(p.parties)
-                  ? (p.parties[0] as any)?.system_type
-                  : (p.parties as any)?.system_type;
+              partnerResults.forEach(({ data: allPartners, error: partnersErr }) => {
+                if (!partnersErr && allPartners) {
+                  allPartners.forEach((p: any) => {
+                    const pName = Array.isArray(p.parties)
+                      ? (p.parties[0] as any)?.party_name
+                      : (p.parties as any)?.party_name;
+                    const sysType = Array.isArray(p.parties)
+                      ? (p.parties[0] as any)?.system_type
+                      : (p.parties as any)?.system_type;
 
-                if (sysType !== 'commission' || !partnerMap.has(p.linked_transaction_id)) {
-                  partnerMap.set(p.linked_transaction_id, pName || 'System');
+                    if (sysType !== 'commission' || !partnerMap.has(p.linked_transaction_id)) {
+                      partnerMap.set(p.linked_transaction_id, pName || 'System');
+                    }
+                  });
                 }
               });
 
@@ -228,9 +245,9 @@ const ProfitLossReport = () => {
               });
               list.sort((a, b) => b.amount - a.amount);
               setPartyContributions(list);
+            } else {
+              setPartyContributions([]);
             }
-          } else {
-            setPartyContributions([]);
           }
         }
       }
@@ -244,7 +261,7 @@ const ProfitLossReport = () => {
 
   useEffect(() => {
     fetchData();
-  }, [user, currentPage, startDate, endDate, debouncedSearch]);
+  }, [user?.id, currentPage, startDate, endDate, debouncedSearch]);
 
   const netProfit = totalEarned - totalPayout;
   const totalPages = Math.ceil(totalEntries / ITEMS_PER_PAGE);

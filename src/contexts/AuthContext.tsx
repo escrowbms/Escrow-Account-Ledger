@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState, useRef } from 'react';
 import { supabase } from '../lib/supabase';
 import type { Session, User } from '@supabase/supabase-js';
 import { checkIsRegularUser, type AccountType } from '../utils/userType';
@@ -62,83 +62,115 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   });
 
-  const fetchProfile = async (userId: string, userEmail?: string, userFullName?: string, userMetadata?: any) => {
-    try {
-      // 5-second timeout for background profile fetches
-      const timeoutPromise = new Promise<{ data: null; error: Error }>((resolve) => 
-        setTimeout(() => resolve({ data: null, error: new Error('Profile fetch timeout') }), 5000)
-      );
+  const lastProfileFetchRef = useRef<{ userId: string; fetchedAt: number; data: any } | null>(null);
+  const inFlightProfileRef = useRef<{ userId: string; promise: Promise<any> } | null>(null);
 
-      const fetchPromise = supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', userId)
-        .single();
-
-      let { data, error } = await Promise.race([fetchPromise, timeoutPromise]) as { data: any, error: any };
-
-      // Self-heal: If profile record is missing for this user, auto-create it
-      if (error && error.code === 'PGRST116') {
-        try {
-          const { data: newProfile } = await supabase
-            .from('profiles')
-            .upsert({
-              id: userId,
-              full_name: userFullName || null,
-              company_email: userEmail || null,
-            })
-            .select()
-            .single();
-          if (newProfile) {
-            data = newProfile;
-            error = null;
-          }
-        } catch {
-          // ignore auto-creation fallback error
-        }
+  const fetchProfile = async (
+    userId: string,
+    userEmail?: string,
+    userFullName?: string,
+    userMetadata?: any,
+    force = false
+  ) => {
+    if (!force) {
+      if (inFlightProfileRef.current?.userId === userId) {
+        return inFlightProfileRef.current.promise;
       }
-
-      if (error) {
-        return null;
+      if (
+        lastProfileFetchRef.current?.userId === userId &&
+        Date.now() - lastProfileFetchRef.current.fetchedAt < 10000
+      ) {
+        return lastProfileFetchRef.current.data;
       }
+    }
 
-      if (data) {
-        // Resolve account_type from user_metadata, system_settings, or defaults
-        let resolvedType: AccountType = (userMetadata?.account_type as any) || null;
-        if (!resolvedType) {
+    const runFetch = async () => {
+      try {
+        // 5-second timeout for background profile fetches
+        const timeoutPromise = new Promise<{ data: null; error: Error }>((resolve) => 
+          setTimeout(() => resolve({ data: null, error: new Error('Profile fetch timeout') }), 5000)
+        );
+
+        const fetchPromise = supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', userId)
+          .maybeSingle();
+
+        let { data, error } = await Promise.race([fetchPromise, timeoutPromise]) as { data: any, error: any };
+
+        // Self-heal: If profile record is missing for this user, auto-create it
+        if (!data && (!error || error.code === 'PGRST116')) {
           try {
-            const { data: stData } = await supabase
-              .from('system_settings')
-              .select('*')
-              .eq('key', 'user_account_types')
-              .single();
-            if (stData?.value && stData.value[userId]) {
-              resolvedType = stData.value[userId] as AccountType;
+            const { data: newProfile } = await supabase
+              .from('profiles')
+              .upsert({
+                id: userId,
+                full_name: userFullName || null,
+                company_email: userEmail || null,
+              })
+              .select()
+              .maybeSingle();
+            if (newProfile) {
+              data = newProfile;
+              error = null;
             }
           } catch {
-            // ignore settings fetch error
+            // ignore auto-creation fallback error
           }
         }
-        if (!resolvedType) {
-          resolvedType = checkIsRegularUser({ id: userId, email: userEmail }, data) ? 'regular' : 'ca';
-        }
-        (data as any).account_type = resolvedType;
 
-        try {
-          localStorage.setItem('cached_profile', JSON.stringify(data));
-        } catch (e) {
-          console.error('Error caching profile:', e);
+        if (error) {
+          return null;
+        }
+
+        if (data) {
+          // Resolve account_type from user_metadata, system_settings, or defaults
+          let resolvedType: AccountType = (userMetadata?.account_type as any) || null;
+          if (!resolvedType) {
+            try {
+              const { data: stData } = await supabase
+                .from('system_settings')
+                .select('value')
+                .eq('key', 'user_account_types')
+                .maybeSingle();
+              if (stData?.value && stData.value[userId]) {
+                resolvedType = stData.value[userId] as AccountType;
+              }
+            } catch {
+              // ignore settings fetch error
+            }
+          }
+          if (!resolvedType) {
+            resolvedType = checkIsRegularUser({ id: userId, email: userEmail }, data) ? 'regular' : 'ca';
+          }
+          (data as any).account_type = resolvedType;
+          lastProfileFetchRef.current = { userId, fetchedAt: Date.now(), data };
+
+          try {
+            localStorage.setItem('cached_profile', JSON.stringify(data));
+          } catch (e) {
+            console.error('Error caching profile:', e);
+          }
+        }
+        return data;
+      } catch {
+        return null;
+      } finally {
+        if (inFlightProfileRef.current?.userId === userId) {
+          inFlightProfileRef.current = null;
         }
       }
-      return data;
-    } catch {
-      return null;
-    }
+    };
+
+    const promise = runFetch();
+    inFlightProfileRef.current = { userId, promise };
+    return promise;
   };
 
   const refreshProfile = async () => {
     if (user) {
-      const data = await fetchProfile(user.id, user.email, user.user_metadata?.full_name, user.user_metadata);
+      const data = await fetchProfile(user.id, user.email, user.user_metadata?.full_name, user.user_metadata, true);
       setProfile(data);
     }
   };
@@ -209,10 +241,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(currentUser);
       
       if (currentUser) {
-        fetchProfile(currentUser.id, currentUser.email, currentUser.user_metadata?.full_name, currentUser.user_metadata).then((profileData) => {
-          if (mounted && profileData) setProfile(profileData);
-        });
+        const shouldSkipProfileFetch =
+          event === 'INITIAL_SESSION' ||
+          (event === 'TOKEN_REFRESHED' && lastProfileFetchRef.current?.userId === currentUser.id);
+        if (!shouldSkipProfileFetch) {
+          fetchProfile(currentUser.id, currentUser.email, currentUser.user_metadata?.full_name, currentUser.user_metadata).then((profileData) => {
+            if (mounted && profileData) setProfile(profileData);
+          });
+        }
       } else {
+        lastProfileFetchRef.current = null;
         setProfile(null);
         try {
           localStorage.removeItem('cached_profile');

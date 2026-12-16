@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { 
   Search, 
@@ -134,7 +134,22 @@ const LedgerView = () => {
   const transactionListRef = useRef<HTMLDivElement>(null);
   const prevLengthRef = useRef(0);
   const prevPartyIdRef = useRef<string | null>(null);
-  const localToggledIdsRef = useRef<Set<string>>(new Set());
+  const localToggledIdsRef = useRef<Map<string, number>>(new Map());
+  const suppressPartyRealtimeUntilRef = useRef<number>(0);
+
+  const markLocalPartyMutation = useCallback((ms = 2500) => {
+    suppressPartyRealtimeUntilRef.current = Math.max(suppressPartyRealtimeUntilRef.current, Date.now() + ms);
+  }, []);
+
+  const isLocallyToggled = (id: string) => {
+    const expiry = localToggledIdsRef.current.get(id);
+    if (!expiry) return false;
+    if (Date.now() > expiry) {
+      localToggledIdsRef.current.delete(id);
+      return false;
+    }
+    return true;
+  };
 
   // confirmation dialog state passing
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -148,7 +163,11 @@ const LedgerView = () => {
   // DB Sync logic
   const fetchParties = async () => {
     try {
-      const { data, error } = await supabase.from('parties').select('*').order('party_name', { ascending: true });
+      let query = supabase.from('parties').select('*').order('party_name', { ascending: true });
+      if (authUser?.id) {
+        query = query.eq('user_id', authUser.id);
+      }
+      const { data, error } = await query;
       if (error) throw error;
       const cleanData = (data || []) as Party[];
       setParties(cleanData);
@@ -196,7 +215,8 @@ const LedgerView = () => {
     editFormData,
     setEditFormData,
     fetchTransactions,
-    fetchAllTransactionsForPrint,
+    ensurePrintTransactions,
+    shouldIgnoreTxRealtimeEvent,
     handleMondayFinal,
     handleBulkMondayFinal,
     handleDeleteTns,
@@ -211,15 +231,13 @@ const LedgerView = () => {
     parties,
     fetchParties,
     isOldRecordsView,
-    setConfirmDialog
+    setConfirmDialog,
+    markLocalPartyMutation
   });
 
   const toggleCheckedTns = (tnsId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    localToggledIdsRef.current.add(tnsId);
-    setTimeout(() => {
-      localToggledIdsRef.current.delete(tnsId);
-    }, 5000);
+    localToggledIdsRef.current.set(tnsId, Date.now() + 5000);
 
     let nextCheckedState = false;
 
@@ -254,13 +272,15 @@ const LedgerView = () => {
 
   const toggleSelectAllChecked = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    transactions.forEach(t => localToggledIdsRef.current.add(t.id));
-    setTimeout(() => {
-      localToggledIdsRef.current.clear();
-    }, 5000);
 
     const allChecked = transactions.length > 0 && transactions.every(t => t.is_checked);
     const nextCheckedState = !allChecked;
+    const tnsIdsToUpdate = transactions
+      .filter(t => Boolean(t.is_checked) !== nextCheckedState)
+      .map(t => t.id);
+
+    const expiry = Date.now() + 5000;
+    tnsIdsToUpdate.forEach(id => localToggledIdsRef.current.set(id, expiry));
 
     setTransactions(prev => {
       const updated = prev.map(t => ({ ...t, is_checked: nextCheckedState }));
@@ -273,29 +293,69 @@ const LedgerView = () => {
       return updated;
     });
 
-    if (isOldRecordsView) return;
+    if (isOldRecordsView || tnsIdsToUpdate.length === 0) return;
 
-    const tnsIdsToUpdate = transactions.map(t => t.id);
-    if (tnsIdsToUpdate.length === 0) return;
-
-    supabase
-      .from('transactions')
-      .update({ is_checked: nextCheckedState })
-      .in('id', tnsIdsToUpdate)
-      .then(({ error }) => {
-        if (error) console.error('Error batch updating checked state in DB:', error);
-      });
+    const chunkSize = 200;
+    for (let i = 0; i < tnsIdsToUpdate.length; i += chunkSize) {
+      const chunk = tnsIdsToUpdate.slice(i, i + chunkSize);
+      supabase
+        .from('transactions')
+        .update({ is_checked: nextCheckedState })
+        .in('id', chunk)
+        .then(({ error }) => {
+          if (error) console.error('Error batch updating checked state in DB:', error);
+        });
+    }
   };
 
   // Load parties list and click outside listeners on mount
   useEffect(() => {
     fetchParties();
-    
-    const partiesChannel = supabase.channel('ledger-parties-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'parties' }, () => {
-        fetchParties();
-      })
-      .subscribe();
+
+    let partiesChannel: ReturnType<typeof supabase.channel> | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let hiddenDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let disconnectedWhileHidden = false;
+
+    const subscribeParties = () => {
+      if (!authUser?.id || partiesChannel) return;
+      partiesChannel = supabase.channel(`ledger-parties-changes-${authUser.id}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'parties', filter: `user_id=eq.${authUser.id}` }, () => {
+          if (Date.now() < suppressPartyRealtimeUntilRef.current) return;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            fetchParties();
+          }, 400);
+        })
+        .subscribe();
+    };
+
+    subscribeParties();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
+        hiddenDisconnectTimer = setTimeout(() => {
+          if (partiesChannel) {
+            supabase.removeChannel(partiesChannel);
+            partiesChannel = null;
+            disconnectedWhileHidden = true;
+          }
+        }, 15000);
+      } else {
+        if (hiddenDisconnectTimer) {
+          clearTimeout(hiddenDisconnectTimer);
+          hiddenDisconnectTimer = null;
+        }
+        if (disconnectedWhileHidden) {
+          disconnectedWhileHidden = false;
+          fetchParties();
+          subscribeParties();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
@@ -309,9 +369,12 @@ const LedgerView = () => {
     
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
-      supabase.removeChannel(partiesChannel);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
+      if (partiesChannel) supabase.removeChannel(partiesChannel);
     };
-  }, []);
+  }, [authUser?.id]);
 
   // Sync selectedParty with URL and fetch transactions
   useEffect(() => {
@@ -362,19 +425,28 @@ const LedgerView = () => {
   const prevOldRecordsViewRef = useRef(isOldRecordsView);
 
   useEffect(() => {
-    if (selectedParty) {
-      fetchTransactions(selectedParty.id, isOldRecordsView);
-      
-      setTimeout(() => {
-        linkedSearchRef.current?.focus();
-      }, 50);
+    const partyId = selectedParty?.id;
+    if (!partyId) return;
 
-      const channel = supabase.channel(`ledger-${selectedParty.id}`)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions', filter: `party_id=eq.${selectedParty.id}` }, (payload: any) => {
+    fetchTransactions(partyId, isOldRecordsView);
+    
+    setTimeout(() => {
+      linkedSearchRef.current?.focus();
+    }, 50);
+
+    let channel: ReturnType<typeof supabase.channel> | null = null;
+    let refetchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let hiddenDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let disconnectedWhileHidden = false;
+
+    const subscribeTransactions = () => {
+      if (channel) return;
+      channel = supabase.channel(`ledger-${partyId}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions', filter: `party_id=eq.${partyId}` }, (payload: any) => {
           if (payload?.eventType === 'UPDATE' && payload?.new) {
             const newObj = payload.new;
             // 1. If we triggered this check locally, ignore the echo completely
-            if (localToggledIdsRef.current.has(newObj.id)) {
+            if (isLocallyToggled(newObj.id)) {
               return;
             }
 
@@ -402,22 +474,53 @@ const LedgerView = () => {
               return;
             }
           }
-          fetchTransactions(selectedParty.id, isOldRecordsViewRef.current, true);
-          fetchAllTransactionsForPrint(selectedParty.id);
+
+          if (shouldIgnoreTxRealtimeEvent()) {
+            return;
+          }
+
+          if (refetchDebounceTimer) clearTimeout(refetchDebounceTimer);
+          refetchDebounceTimer = setTimeout(() => {
+            fetchTransactions(partyId, isOldRecordsViewRef.current, true);
+          }, 350);
         })
         .subscribe();
-      
-      return () => { 
-        supabase.removeChannel(channel); 
-      };
-    }
-  }, [selectedParty, isOldRecordsView]);
+    };
 
-  useEffect(() => {
-    if (selectedParty) {
-      fetchAllTransactionsForPrint(selectedParty.id);
-    }
-  }, [selectedParty?.id]);
+    subscribeTransactions();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
+        hiddenDisconnectTimer = setTimeout(() => {
+          if (channel) {
+            supabase.removeChannel(channel);
+            channel = null;
+            disconnectedWhileHidden = true;
+          }
+        }, 15000);
+      } else {
+        if (hiddenDisconnectTimer) {
+          clearTimeout(hiddenDisconnectTimer);
+          hiddenDisconnectTimer = null;
+        }
+        if (disconnectedWhileHidden) {
+          disconnectedWhileHidden = false;
+          fetchTransactions(partyId, isOldRecordsViewRef.current, true);
+          subscribeTransactions();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (refetchDebounceTimer) clearTimeout(refetchDebounceTimer);
+      if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
+      if (channel) supabase.removeChannel(channel); 
+    };
+  }, [selectedParty?.id, isOldRecordsView]);
 
   // Auto scroll to bottom ONLY when a new party is selected, view mode changes, or a new transaction is added.
   // Preserves scroll position when ticking checkboxes, selecting rows, or updating existing records!
@@ -521,15 +624,19 @@ const LedgerView = () => {
     setIsOldRecordsView(false);
   };
 
-  const handlePrintConfirm = (filterType: 'all' | 'date', startDate: string, endDate: string) => {
+  const handlePrintConfirm = async (filterType: 'all' | 'date', startDate: string, endDate: string) => {
     setPrintFilterType(filterType);
     setPrintStartDate(startDate);
     setPrintEndDate(endDate);
     setIsPrintModalOpen(false);
+
+    if (selectedParty) {
+      await ensurePrintTransactions(selectedParty.id);
+    }
     
     setTimeout(() => {
       window.print();
-    }, 300);
+    }, 200);
   };
 
   const handleExitParty = () => {
@@ -720,7 +827,6 @@ const LedgerView = () => {
       action: () => { 
         if (selectedParty) { 
           fetchTransactions(selectedParty.id, isOldRecordsView); 
-          fetchAllTransactionsForPrint(selectedParty.id); 
         } 
       } 
     },
@@ -765,7 +871,12 @@ const LedgerView = () => {
       name: 'Print', 
       icon: <Printer className="w-4 h-4" />, 
       color: 'bg-slate-100 text-slate-600', 
-      action: () => setIsPrintModalOpen(true) 
+      action: () => {
+        setIsPrintModalOpen(true);
+        if (selectedParty) {
+          ensurePrintTransactions(selectedParty.id);
+        }
+      }
     },
     { 
       name: 'WhatsApp Report', 
@@ -1593,6 +1704,7 @@ const LedgerView = () => {
         companyName={profile?.company_name || 'LOFFERS DTF'}
         companyPhone={profile?.company_phone || ''}
         onPartyPhoneUpdated={(partyId, newPhone) => {
+          markLocalPartyMutation();
           setParties(prev => prev.map(p => p.id === partyId ? { ...p, phone: newPhone } : p));
           if (selectedParty && selectedParty.id === partyId) {
             setSelectedParty(prev => prev ? { ...prev, phone: newPhone } : null);

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { 
   Search, 
   RefreshCcw, 
@@ -71,6 +71,7 @@ const TransactionReport = () => {
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
   const ITEMS_PER_PAGE = 20;
+  const lastStatsFilterKeyRef = useRef<string | null>(null);
 
   // Search Debounce Effect
   useEffect(() => {
@@ -194,19 +195,23 @@ const TransactionReport = () => {
 
       setTransactions(processedTns);
 
-      // 3. Fetch stats aggregates for the entire filtered set in background
-      const statsQ = buildFilteredQuery('credit, debit');
-      if (statsQ) {
-        const { data: statsData, error: statsErr } = await statsQ;
-        if (!statsErr && statsData) {
-          const statsList = statsData as any[];
-          const creditSum = statsList.reduce((sum, t) => sum + t.credit, 0);
-          const debitSum = statsList.reduce((sum, t) => sum + t.debit, 0);
-          const volumeSum = statsList.reduce((sum, t) => sum + Math.max(t.credit, t.debit), 0);
-          
-          setTotalCredit(creditSum);
-          setTotalDebit(debitSum);
-          setTotalVolume(volumeSum);
+      // 3. Fetch stats aggregates only when filters change or manually refreshed (skip on page change)
+      const filterKey = `${user.id}|${selectedPartyId}|${tnsTypeFilter}|${statusFilter}|${startDate}|${endDate}|${debouncedSearch}`;
+      if (isSilent || lastStatsFilterKeyRef.current !== filterKey) {
+        const statsQ = buildFilteredQuery('credit, debit');
+        if (statsQ) {
+          const { data: statsData, error: statsErr } = await statsQ;
+          if (!statsErr && statsData) {
+            lastStatsFilterKeyRef.current = filterKey;
+            const statsList = statsData as any[];
+            const creditSum = statsList.reduce((sum, t) => sum + t.credit, 0);
+            const debitSum = statsList.reduce((sum, t) => sum + t.debit, 0);
+            const volumeSum = statsList.reduce((sum, t) => sum + Math.max(t.credit, t.debit), 0);
+            
+            setTotalCredit(creditSum);
+            setTotalDebit(debitSum);
+            setTotalVolume(volumeSum);
+          }
         }
       }
     } catch (err) {
@@ -219,11 +224,11 @@ const TransactionReport = () => {
 
   useEffect(() => {
     fetchParties();
-  }, [user]);
+  }, [user?.id]);
 
   useEffect(() => {
     fetchData();
-  }, [user, currentPage, selectedPartyId, tnsTypeFilter, statusFilter, startDate, endDate, debouncedSearch]);
+  }, [user?.id, currentPage, selectedPartyId, tnsTypeFilter, statusFilter, startDate, endDate, debouncedSearch]);
 
   const totalPages = Math.ceil(totalEntries / ITEMS_PER_PAGE);
 

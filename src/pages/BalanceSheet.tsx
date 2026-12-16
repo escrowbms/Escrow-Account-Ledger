@@ -106,11 +106,14 @@ const BalanceSheet = () => {
       });
 
       // Sort by sr_no or name for consistent display
+      // Sort by absolute balance amount ascending (smallest to largest)
       mappedParties.sort((a, b) => {
-        const numA = parseInt(a.sr_no) || 0;
-        const numB = parseInt(b.sr_no) || 0;
-        return numA - numB || a.party_name.localeCompare(b.party_name);
-      });
+      const absA = Math.abs(a.balance);
+      const absB = Math.abs(b.balance);
+       if (absA === absB) return a.party_name.localeCompare(b.party_name);
+                   return absA - absB;
+                          });
+
 
       setParties(isLofferUser ? mappedParties.filter(p => p.system_type === 'normal') : mappedParties);
       try {
@@ -127,7 +130,7 @@ const BalanceSheet = () => {
 
   useEffect(() => {
     fetchData();
-  }, [user]);
+  }, [user?.id]);
 
   // Apply search filter and zero balance filter
   const filteredParties = parties.filter(p => {

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { supabase } from '../lib/supabase';
 import { checkIsRegularUser } from '../utils/userType';
 
@@ -56,6 +56,7 @@ interface UseLedgerTransactionsProps {
     type: 'danger' | 'warning' | 'success';
     onConfirm: () => void;
   }>>;
+  markLocalPartyMutation?: () => void;
 }
 
 export const useLedgerTransactions = ({
@@ -64,7 +65,8 @@ export const useLedgerTransactions = ({
   parties,
   fetchParties,
   isOldRecordsView,
-  setConfirmDialog
+  setConfirmDialog,
+  markLocalPartyMutation
 }: UseLedgerTransactionsProps) => {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [printTransactions, setPrintTransactions] = useState<Transaction[]>([]);
@@ -92,22 +94,50 @@ export const useLedgerTransactions = ({
     linkedSearch: string;
   }>({ remarks: '', amount: '', linkedParty: null, linkedSearch: '' });
 
-  // Reset DC Report states when selected party changes
+  const printVersionRef = useRef<number>(0);
+  const loadedPrintMetaRef = useRef<{ partyId: string; version: number } | null>(null);
+  const printFetchPromiseRef = useRef<{ partyId: string; version: number; promise: Promise<Transaction[]> } | null>(null);
+  const suppressTxRealtimeUntilRef = useRef<number>(0);
+
+  const markLocalTxMutation = (ms = 2500) => {
+    suppressTxRealtimeUntilRef.current = Math.max(suppressTxRealtimeUntilRef.current, Date.now() + ms);
+    printVersionRef.current += 1;
+  };
+
+  const shouldIgnoreTxRealtimeEvent = () => {
+    return Date.now() < suppressTxRealtimeUntilRef.current;
+  };
+
+  // Reset DC Report and print cache states when selected party changes
   useEffect(() => {
     setDcReportData(null);
     setDcFromDate('');
     setDcToDate('');
     setIsDcModalOpen(false);
+    setPrintTransactions([]);
+    loadedPrintMetaRef.current = null;
+    printFetchPromiseRef.current = null;
+    printVersionRef.current += 1;
   }, [selectedParty?.id]);
 
-  const getBalance = async (partyId: string) => {
+  const getLatestBalanceInfo = async (partyId: string): Promise<{ balance: number; transaction_date: string | null }> => {
     const { data } = await supabase
       .from('transactions')
-      .select('balance')
+      .select('balance, transaction_date')
       .eq('party_id', partyId)
+      .or('is_finalized.is.null,is_finalized.eq.false')
       .order('transaction_date', { ascending: false })
+      .order('created_at', { ascending: false })
       .limit(1);
-    return data?.[0]?.balance || 0;
+    return {
+      balance: data?.[0]?.balance || 0,
+      transaction_date: data?.[0]?.transaction_date || null
+    };
+  };
+
+  const getBalance = async (partyId: string) => {
+    const info = await getLatestBalanceInfo(partyId);
+    return info.balance;
   };
 
   const fetchTransactions = async (partyId: string, showArchived: boolean = false, isSilent: boolean = false) => {
@@ -216,6 +246,7 @@ export const useLedgerTransactions = ({
 
       setTransactions(currentTns);
       setClosingBalance(currentTns.length > 0 ? currentTns[currentTns.length - 1].balance : 0);
+      printVersionRef.current += 1;
     } catch (err) {
       console.error('Error fetching transactions:', err);
     } finally {
@@ -225,7 +256,8 @@ export const useLedgerTransactions = ({
     }
   };
 
-  const fetchAllTransactionsForPrint = async (partyId: string) => {
+  const fetchAllTransactionsForPrint = async (partyId: string): Promise<Transaction[]> => {
+    const targetVersion = printVersionRef.current;
     try {
       let currentTns: Transaction[] = [];
       let page = 0;
@@ -304,48 +336,125 @@ export const useLedgerTransactions = ({
         });
       }
       setPrintTransactions(currentTns);
+      loadedPrintMetaRef.current = { partyId, version: targetVersion };
+      return currentTns;
     } catch (err) {
       console.error('Error fetching print transactions:', err);
+      return [];
     }
   };
 
-  const recalculateBalances = async (partyId: string) => {
+  const ensurePrintTransactions = async (partyId: string): Promise<Transaction[]> => {
+    const currentVersion = printVersionRef.current;
+    if (
+      loadedPrintMetaRef.current &&
+      loadedPrintMetaRef.current.partyId === partyId &&
+      loadedPrintMetaRef.current.version === currentVersion
+    ) {
+      return printTransactions;
+    }
+
+    if (
+      printFetchPromiseRef.current &&
+      printFetchPromiseRef.current.partyId === partyId &&
+      printFetchPromiseRef.current.version === currentVersion
+    ) {
+      return printFetchPromiseRef.current.promise;
+    }
+
+    const promise = fetchAllTransactionsForPrint(partyId).finally(() => {
+      if (printFetchPromiseRef.current?.promise === promise) {
+        printFetchPromiseRef.current = null;
+      }
+    });
+
+    printFetchPromiseRef.current = { partyId, version: currentVersion, promise };
+    return promise;
+  };
+
+  const recalculateBalances = async (partyId: string, fromDate?: string) => {
     try {
-      const { data: activeTns, error } = await supabase
-        .from('transactions')
-        .select('*')
-        .eq('party_id', partyId)
-        .or('is_finalized.is.null,is_finalized.eq.false')
-        .order('transaction_date', { ascending: true })
-        .order('created_at', { ascending: true });
-
-      if (error) throw error;
-      if (!activeTns || activeTns.length === 0) return;
-
       let runningBalance = 0;
-      const updates = [];
+
+      if (fromDate) {
+        const { data: prevData, error: prevErr } = await supabase
+          .from('transactions')
+          .select('balance')
+          .eq('party_id', partyId)
+          .or('is_finalized.is.null,is_finalized.eq.false')
+          .lt('transaction_date', fromDate)
+          .order('transaction_date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(1);
+
+        if (prevErr) throw prevErr;
+        runningBalance = Number(prevData?.[0]?.balance || 0);
+      }
+
+      let activeTns: Array<{ id: string; credit: number; debit: number; balance: number; is_settlement?: boolean }> = [];
+      let page = 0;
+      const pageSize = 1000;
+      let hasMore = true;
+
+      while (hasMore) {
+        let query = supabase
+          .from('transactions')
+          .select('id, credit, debit, balance, is_settlement')
+          .eq('party_id', partyId)
+          .or('is_finalized.is.null,is_finalized.eq.false');
+
+        if (fromDate) {
+          query = query.gte('transaction_date', fromDate);
+        }
+
+        const { data: pageData, error } = await query
+          .order('transaction_date', { ascending: true })
+          .order('created_at', { ascending: true })
+          .range(page * pageSize, (page + 1) * pageSize - 1);
+
+        if (error) throw error;
+
+        if (pageData && pageData.length > 0) {
+          activeTns = activeTns.concat(pageData as any);
+          if (pageData.length < pageSize) {
+            hasMore = false;
+          } else {
+            page++;
+          }
+        } else {
+          hasMore = false;
+        }
+      }
+
+      if (activeTns.length === 0) return;
+
+      const updates: Array<{ id: string; balance: number }> = [];
 
       for (let i = 0; i < activeTns.length; i++) {
         const t = activeTns[i];
         if (t.is_settlement) {
-          runningBalance = t.balance;
+          runningBalance = Number(t.balance);
         } else {
-          runningBalance = runningBalance + t.credit - t.debit;
-          if (t.balance !== runningBalance) {
+          runningBalance = runningBalance + Number(t.credit) - Number(t.debit);
+          if (Number(t.balance) !== runningBalance) {
             updates.push({ id: t.id, balance: runningBalance });
           }
         }
       }
 
       if (updates.length > 0) {
-        await Promise.all(
-          updates.map(update =>
-            supabase
-              .from('transactions')
-              .update({ balance: update.balance })
-              .eq('id', update.id)
-          )
-        );
+        const batchSize = 20;
+        for (let i = 0; i < updates.length; i += batchSize) {
+          const slice = updates.slice(i, i + batchSize);
+          await Promise.all(
+            slice.map(update =>
+              supabase
+                .from('transactions')
+                .update({ balance: update.balance })
+                .eq('id', update.id)
+            )
+          );
+        }
       }
     } catch (err) {
       console.error('Error recalculating balances:', err);
@@ -365,13 +474,17 @@ export const useLedgerTransactions = ({
       onConfirm: async () => {
         setConfirmDialog(prev => ({ ...prev, isOpen: false }));
         setSubmitting(true);
+        markLocalTxMutation(5000);
+        markLocalPartyMutation?.();
         try {
           const { data: latestTns, error: fErr } = await supabase
             .from('transactions')
-            .select('*')
+            .select('balance')
             .eq('party_id', selectedParty.id)
             .or('is_finalized.is.null,is_finalized.eq.false')
-            .order('transaction_date', { ascending: true });
+            .order('transaction_date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .limit(1);
 
           if (fErr) throw fErr;
           if (!latestTns || latestTns.length === 0) {
@@ -382,15 +495,14 @@ export const useLedgerTransactions = ({
 
             if (updateErr) throw updateErr;
 
+            markLocalPartyMutation?.();
             await fetchParties();
-            setTimeout(() => {
-              fetchTransactions(selectedParty.id);
-              fetchAllTransactionsForPrint(selectedParty.id);
-            }, 500);
+            await fetchTransactions(selectedParty.id);
+            markLocalTxMutation(2000);
             return;
           }
 
-          const closingBal = latestTns[latestTns.length - 1].balance;
+          const closingBal = latestTns[0].balance;
 
           const { error: rpcError } = await supabase.rpc('execute_monday_final', {
             p_party_id: selectedParty.id,
@@ -401,11 +513,10 @@ export const useLedgerTransactions = ({
 
           if (rpcError) throw rpcError;
 
+          markLocalPartyMutation?.();
           await fetchParties();
-          setTimeout(() => {
-            fetchTransactions(selectedParty.id);
-            fetchAllTransactionsForPrint(selectedParty.id);
-          }, 500);
+          await fetchTransactions(selectedParty.id);
+          markLocalTxMutation(2000);
         } catch (err) {
           console.error('Monday Final Error:', err);
           alert('Failed to finalize: ' + (err as any).message);
@@ -427,21 +538,24 @@ export const useLedgerTransactions = ({
       onConfirm: async () => {
         setConfirmDialog(prev => ({ ...prev, isOpen: false }));
         setSubmitting(true);
+        markLocalPartyMutation?.();
         try {
           const partyIds = Array.from(selectedPartyIds);
           
           await Promise.all(partyIds.map(async (pId) => {
             const { data: activeTns, error: fetchErr } = await supabase
               .from('transactions')
-              .select('*')
+              .select('balance')
               .eq('party_id', pId)
               .or('is_finalized.is.null,is_finalized.eq.false')
-              .order('transaction_date', { ascending: true });
+              .order('transaction_date', { ascending: false })
+              .order('created_at', { ascending: false })
+              .limit(1);
 
             if (fetchErr) throw fetchErr;
 
             if (activeTns && activeTns.length > 0) {
-              const closingBal = activeTns[activeTns.length - 1].balance;
+              const closingBal = activeTns[0].balance;
 
               const { error: rpcError } = await supabase.rpc('execute_monday_final', {
                 p_party_id: pId,
@@ -462,6 +576,7 @@ export const useLedgerTransactions = ({
           }));
           
           setSelectedPartyIds(new Set());
+          markLocalPartyMutation?.();
           await fetchParties();
         } catch (err) {
           console.error('Bulk Monday Final Error:', err);
@@ -494,17 +609,36 @@ export const useLedgerTransactions = ({
       onConfirm: async () => {
         setConfirmDialog(prev => ({ ...prev, isOpen: false }));
         setSubmitting(true);
+        markLocalTxMutation(5000);
+        markLocalPartyMutation?.();
         try {
           const selectedEntries = transactions.filter(t => selectedTnsIds.has(t.id));
           const allAnchorIds = new Set<string>();
-          selectedEntries?.forEach(e => { allAnchorIds.add(e.linked_transaction_id || e.id); });
+          const earliestDateByParty = new Map<string, string>();
+          selectedEntries?.forEach(e => {
+            allAnchorIds.add(e.linked_transaction_id || e.id);
+            if (e.transaction_date) {
+              const existing = earliestDateByParty.get(selectedParty.id);
+              if (!existing || e.transaction_date < existing) {
+                earliestDateByParty.set(selectedParty.id, e.transaction_date);
+              }
+            }
+          });
           
           const { data: tnsToDelete } = await supabase
             .from('transactions')
-            .select('party_id')
+            .select('party_id, transaction_date')
             .or(`id.in.(${Array.from(allAnchorIds).map(id => `"${id}"`).join(',')}),linked_transaction_id.in.(${Array.from(allAnchorIds).map(id => `"${id}"`).join(',')})`);
           
           const affectedPartyIds = new Set<string>([selectedParty.id, ...(tnsToDelete?.map(t => t.party_id) || [])]);
+          tnsToDelete?.forEach(t => {
+            if (t.party_id && t.transaction_date) {
+              const existing = earliestDateByParty.get(t.party_id);
+              if (!existing || t.transaction_date < existing) {
+                earliestDateByParty.set(t.party_id, t.transaction_date);
+              }
+            }
+          });
 
           const { error } = await supabase
             .from('transactions')
@@ -513,14 +647,17 @@ export const useLedgerTransactions = ({
             
           if (error) throw error;
 
-          await Promise.all(Array.from(affectedPartyIds).map(pId => recalculateBalances(pId)));
+          await Promise.all(
+            Array.from(affectedPartyIds).map(pId => recalculateBalances(pId, earliestDateByParty.get(pId)))
+          );
 
           setSelectedTnsIds(new Set());
+          markLocalPartyMutation?.();
           await Promise.all([
             fetchParties(),
-            selectedParty ? fetchTransactions(selectedParty.id) : Promise.resolve(),
-            selectedParty ? fetchAllTransactionsForPrint(selectedParty.id) : Promise.resolve()
+            selectedParty ? fetchTransactions(selectedParty.id) : Promise.resolve()
           ]);
+          markLocalTxMutation(2000);
         } catch (err) { 
           console.error(err); 
           alert("Failed to delete records. " + (err as any).message);
@@ -545,12 +682,14 @@ export const useLedgerTransactions = ({
     }
 
     setSubmitting(true);
+    markLocalTxMutation(5000);
+    markLocalPartyMutation?.();
     try {
       const anchorId = tnsA.linked_transaction_id || tnsA.id;
 
       const { data: tnsToModify } = await supabase
         .from('transactions')
-        .select('party_id')
+        .select('party_id, transaction_date')
         .eq('linked_transaction_id', anchorId);
       
       const affectedPartyIds = new Set<string>(
@@ -560,6 +699,20 @@ export const useLedgerTransactions = ({
           ...(tnsToModify?.map(t => t.party_id) || [])
         ].filter(Boolean) as string[]
       );
+
+      const earliestDateByParty = new Map<string, string>();
+      if (tnsA.transaction_date) {
+        earliestDateByParty.set(selectedParty.id, tnsA.transaction_date);
+        earliestDateByParty.set(editFormData.linkedParty.id, tnsA.transaction_date);
+      }
+      tnsToModify?.forEach(t => {
+        if (t.party_id && t.transaction_date) {
+          const existing = earliestDateByParty.get(t.party_id);
+          if (!existing || t.transaction_date < existing) {
+            earliestDateByParty.set(t.party_id, t.transaction_date);
+          }
+        }
+      });
 
       const absAmt = Math.abs(numAmt);
       const primaryType = numAmt > 0 ? 'CR' : 'DR';
@@ -620,15 +773,18 @@ export const useLedgerTransactions = ({
 
       if (insertErr) throw insertErr;
 
-      await Promise.all(Array.from(affectedPartyIds).map(pId => recalculateBalances(pId)));
+      await Promise.all(
+        Array.from(affectedPartyIds).map(pId => recalculateBalances(pId, earliestDateByParty.get(pId) || tnsA.transaction_date))
+      );
 
       setIsEditModalOpen(false);
       setSelectedTnsIds(new Set());
+      markLocalPartyMutation?.();
       await Promise.all([
         fetchParties(),
-        fetchTransactions(selectedParty.id),
-        fetchAllTransactionsForPrint(selectedParty.id)
+        fetchTransactions(selectedParty.id)
       ]);
+      markLocalTxMutation(2000);
     } catch (err) {
       console.error(err);
       alert('Modification failed: ' + ((err as any).message || 'Unknown database error'));
@@ -872,6 +1028,7 @@ export const useLedgerTransactions = ({
   const createTransactionEntry = async (amountVal: string, remarksVal: string, linkedPartyVal: Party, entryDateVal?: string) => {
     if (!selectedParty || !amountVal || parseFloat(amountVal) === 0 || !linkedPartyVal || !authUser) return false;
     setSubmitting(true);
+    markLocalTxMutation(5000);
     const parsedAmt = parseFloat(amountVal);
     const numAmt = Math.sign(parsedAmt) * Math.round(Math.abs(parsedAmt));
     const absAmt = Math.abs(numAmt);
@@ -891,12 +1048,15 @@ export const useLedgerTransactions = ({
           finalTxnDate = customDate.toISOString();
         }
       }
+      const effectiveTxnDate = finalTxnDate || new Date().toISOString();
 
-      // Get current balances
-      const [balA, balB] = await Promise.all([
-        getBalance(selectedParty.id),
-        getBalance(linkedPartyVal.id)
+      // Get current balances and latest transaction dates
+      const [balInfoA, balInfoB] = await Promise.all([
+        getLatestBalanceInfo(selectedParty.id),
+        getLatestBalanceInfo(linkedPartyVal.id)
       ]);
+      const balA = balInfoA.balance;
+      const balB = balInfoB.balance;
 
       const creditA = firstPartyType === 'CR' ? absAmt : 0;
       const debitA = firstPartyType === 'DR' ? absAmt : 0;
@@ -918,7 +1078,7 @@ export const useLedgerTransactions = ({
           credit: creditA,
           debit: debitA,
           balance: newBalA,
-          ...(finalTxnDate ? { transaction_date: finalTxnDate } : {})
+          transaction_date: effectiveTxnDate
         },
         {
           id: generateUUID(),
@@ -930,22 +1090,26 @@ export const useLedgerTransactions = ({
           credit: creditB,
           debit: debitB,
           balance: newBalB,
-          ...(finalTxnDate ? { transaction_date: finalTxnDate } : {})
+          transaction_date: effectiveTxnDate
         }
       ]);
 
       if (insertErr) throw insertErr;
 
-      // Recalculate balances to ensure everything is perfect
-      await Promise.all([
-        recalculateBalances(selectedParty.id),
-        recalculateBalances(linkedPartyVal.id)
-      ]);
+      // Only recalculate balances if the entry was backdated before an existing active transaction
+      const effectiveMs = new Date(effectiveTxnDate).getTime();
+      const needsRecalcA = Boolean(balInfoA.transaction_date && effectiveMs < new Date(balInfoA.transaction_date).getTime());
+      const needsRecalcB = Boolean(balInfoB.transaction_date && effectiveMs < new Date(balInfoB.transaction_date).getTime());
 
-      await Promise.all([
-        fetchTransactions(selectedParty.id, isOldRecordsView, true),
-        fetchAllTransactionsForPrint(selectedParty.id)
-      ]);
+      if (needsRecalcA || needsRecalcB) {
+        await Promise.all([
+          needsRecalcA ? recalculateBalances(selectedParty.id, effectiveTxnDate) : Promise.resolve(),
+          needsRecalcB ? recalculateBalances(linkedPartyVal.id, effectiveTxnDate) : Promise.resolve()
+        ]);
+      }
+
+      await fetchTransactions(selectedParty.id, isOldRecordsView, true);
+      markLocalTxMutation(2000);
       
       return true;
     } catch (err) { 
@@ -992,6 +1156,8 @@ export const useLedgerTransactions = ({
     setEditFormData,
     fetchTransactions,
     fetchAllTransactionsForPrint,
+    ensurePrintTransactions,
+    shouldIgnoreTxRealtimeEvent,
     recalculateBalances,
     handleMondayFinal,
     handleBulkMondayFinal,
