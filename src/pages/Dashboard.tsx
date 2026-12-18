@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Settings, PlusCircle, Database, BarChart3, TrendingUp, Users, Activity, AlertCircle, Cloud } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
@@ -6,13 +6,11 @@ import { supabase } from '../lib/supabase';
 import { GlobalLoader } from '../components/ui/GlobalLoader';
 import { autoBackupService, type AutoBackupConfig } from '../services/autoBackupService';
 const Dashboard = () => {
-  const { user, profile } = useAuth();
+  const { user } = useAuth();
   const navigate = useNavigate();
-  const lastFetchedAtRef = useRef<number>(0);
   const [autoConfig, setAutoConfig] = useState<AutoBackupConfig | null>(() => 
     user ? autoBackupService.getConfig(user.id) : null
   );
-
   useEffect(() => {
     if (user) {
       setAutoConfig(autoBackupService.getConfig(user.id));
@@ -23,11 +21,9 @@ const Dashboard = () => {
     window.addEventListener('escrow_auto_backup_change', handleChange);
     return () => window.removeEventListener('escrow_auto_backup_change', handleChange);
   }, [user]);
-
   const [companyName, setCompanyName] = useState<string>(() => {
     return localStorage.getItem('cached_dashboard_company') || '';
   });
-  
   const defaultStats = {
     totalParties: 0,
     todayEntries: 0,
@@ -36,7 +32,6 @@ const Dashboard = () => {
     totalCommission: 0,
     pendingFinals: 0
   };
-
   const [statsData, setStatsData] = useState(() => {
     try {
       const cached = localStorage.getItem('cached_dashboard_stats');
@@ -51,7 +46,6 @@ const Dashboard = () => {
       return defaultStats;
     }
   });
-
   const [loading, setLoading] = useState(() => {
     try {
       const cached = localStorage.getItem('cached_dashboard_stats');
@@ -60,71 +54,43 @@ const Dashboard = () => {
       return true;
     }
   });
-
   useEffect(() => {
-    if (profile) {
-      const name = profile.company_name || profile.full_name || user?.user_metadata?.full_name || 'Valued User';
-      setCompanyName(name);
-      try {
-        localStorage.setItem('cached_dashboard_company', name);
-      } catch {
-        // ignore localStorage quota errors
-      }
-    }
-  }, [profile, user?.user_metadata?.full_name]);
-
-  useEffect(() => {
-    if (!user?.id) return;
+    if (!user) return;
     let mounted = true;
-    
     const fetchDashboardData = async () => {
       try {
-        lastFetchedAtRef.current = Date.now();
         const today = new Date();
         today.setHours(0, 0, 0, 0);
-
-        const profilePromise = profile
-          ? Promise.resolve({ data: profile, error: null })
-          : supabase
-              .from('profiles')
-              .select('full_name, company_name')
-              .eq('id', user.id)
-              .maybeSingle();
-
-        // Fetch profile (if not already loaded), parties + latest balance per party, and today's entries in parallel
-        const [profileRes, partiesRes, todayTnsRes] = await Promise.all([
-          profilePromise,
+        // Fetch all 4 distinct datasets in parallel to optimize initial reload load time!
+        const [profileRes, partiesRes, todayTnsRes, allTnsRes] = await Promise.all([
+          supabase
+            .from('profiles')
+            .select('full_name, company_name')
+            .eq('id', user.id)
+            .single(),
           supabase
             .from('parties')
-            .select(`
-              id,
-              monday_final,
-              system_type,
-              transactions (
-                balance,
-                transaction_date,
-                created_at
-              )
-            `)
-            .eq('user_id', user.id)
-            .order('transaction_date', { foreignTable: 'transactions', ascending: false })
-            .order('created_at', { foreignTable: 'transactions', ascending: false })
-            .limit(1, { foreignTable: 'transactions' }),
+            .select('id, monday_final, system_type')
+            .eq('user_id', user.id),
           supabase
             .from('transactions')
-            .select('credit, debit')
+            .select('credit, debit, transaction_date')
             .eq('user_id', user.id)
-            .gte('transaction_date', today.toISOString())
+            .gte('transaction_date', today.toISOString()),
+          supabase
+            .from('transactions')
+            .select('party_id, balance, transaction_date, parties(system_type)')
+            .eq('user_id', user.id)
+            .order('transaction_date', { ascending: false })
         ]);
-
         if (profileRes.error) throw profileRes.error;
         if (partiesRes.error) throw partiesRes.error;
         if (todayTnsRes.error) throw todayTnsRes.error;
-
+        if (allTnsRes.error) throw allTnsRes.error;
         const profileData = profileRes.data;
         const partiesData = partiesRes.data;
         const todayTns = todayTnsRes.data;
-
+        const allTns = allTnsRes.data;
         if (mounted && profileData) {
           const name = profileData.company_name || profileData.full_name || user.user_metadata?.full_name || 'Valued User';
           setCompanyName(name);
@@ -134,27 +100,22 @@ const Dashboard = () => {
             // ignore localStorage quota errors
           }
         }
-
         const totalParties = partiesData?.length || 0;
-        const pendingFinals = partiesData?.filter(p => p.monday_final !== true && (p.monday_final as any) !== 'true' && p.system_type === 'normal').length || 0;
-
+        const pendingFinals = partiesData?.filter(p => p.monday_final !== true && p.monday_final !== 'true' && p.system_type === 'normal').length || 0;
         const todayEntries = todayTns?.length || 0;
         const todayVolume = Math.round(todayTns?.reduce((sum, t) => sum + Math.max(t.credit, t.debit), 0) || 0);
-
         // Calculate Commission (Balance of the commission system party)
-        const commissionParty = partiesData?.find((p: any) => p.system_type === 'commission');
-        const commissionTns = commissionParty?.transactions as any[] | undefined;
-        const totalCommission = commissionTns && commissionTns.length > 0 ? Math.round(Number(commissionTns[0].balance) || 0) : 0;
-
-        // Calculate Overall Balance using the latest balance per party
-        let totalBalance = 0;
-        partiesData?.forEach((p: any) => {
-          const tns = p.transactions as any[] | undefined;
-          if (tns && tns.length > 0) {
-            totalBalance += Number(tns[0].balance) || 0;
+        const commissionParty = allTns?.find((t: any) => t.parties?.system_type === 'commission');
+        const totalCommission = commissionParty ? Math.round(commissionParty.balance) : 0;
+        // Calculate Overall Balance
+        const latestBalances = new Map();
+        allTns?.forEach(t => {
+          if (!latestBalances.has(t.party_id)) {
+            latestBalances.set(t.party_id, t.balance);
           }
         });
-
+        let totalBalance = 0;
+        latestBalances.forEach(bal => totalBalance += bal);
         if (mounted) {
           const newStats = {
             totalParties,
@@ -177,26 +138,21 @@ const Dashboard = () => {
         if (mounted) setLoading(false);
       }
     };
-
     fetchDashboardData();
-
-    // Refresh quietly only when user returns to this tab after > 20s (avoids idle WebSocket heartbeats)
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && Date.now() - lastFetchedAtRef.current > 20000) {
+    // Subscribe to real-time changes for automatic dashboard updates
+    const dashboardChannel = supabase.channel('dashboard-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions', filter: `user_id=eq.${user.id}` }, () => {
         fetchDashboardData();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'parties', filter: `user_id=eq.${user.id}` }, () => {
+        fetchDashboardData();
+      })
+      .subscribe();
     return () => { 
       mounted = false; 
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      supabase.removeChannel(dashboardChannel);
     };
-  }, [user?.id]);
-
-
-
+  }, [user]);
   const stats = [
     { name: 'Total Parties', value: (statsData?.totalParties ?? 0).toString(), icon: <Users className="w-5 h-5" />, color: 'blue' },
     { name: 'Today Entries', value: (statsData?.todayEntries ?? 0).toString(), icon: <Activity className="w-5 h-5" />, color: 'green' },
@@ -210,18 +166,15 @@ const Dashboard = () => {
     { name: 'Total Commission', value: `₹ ${Math.abs(Math.round(statsData?.totalCommission ?? 0)).toLocaleString()}`, icon: <BarChart3 className="w-5 h-5" />, color: 'indigo' },
     { name: 'Pending Finals', value: (statsData?.pendingFinals ?? 0).toString(), icon: <AlertCircle className="w-5 h-5" />, color: 'amber' },
   ];
-
   const quickActions = [
     { name: 'Configure Settings', desc: 'Setup your business profile & preferences', icon: <Settings />, link: '/configure/company' },
     { name: 'Create New Party', desc: 'Add new clients or business partners', icon: <PlusCircle />, link: '/create/party' },
     { name: 'Data Entry', desc: 'Record daily credit/debit transactions', icon: <Database />, link: '/ledger' },
     { name: 'View Reports', desc: 'Check balances and transaction history', icon: <BarChart3 />, link: '/reports/parties' },
   ];
-
   if (loading) {
     return <GlobalLoader fullScreen={false} />;
   }
-
   return (
     <div className="w-full pb-20 bg-slate-50 dark:bg-slate-950 min-h-screen transition-colors duration-200">
       {/* Welcome Header */}
@@ -253,7 +206,6 @@ const Dashboard = () => {
           </div>
         </div>
       </div>
-
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-12">
         {/* Stats Section */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-12">
@@ -276,7 +228,6 @@ const Dashboard = () => {
             </div>
           ))}
         </div>
-
         {/* Quick Actions Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
           {quickActions.map((action) => (
@@ -296,7 +247,6 @@ const Dashboard = () => {
             </div>
           ))}
         </div>
-
         {/* Recent Activity Placeholder (Could be expanded later) */}
         <div className="mt-12 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm transition-colors duration-200">
           <div className="px-8 py-6 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center text-slate-900 dark:text-white">
@@ -316,5 +266,4 @@ const Dashboard = () => {
     </div>
   );
 };
-
 export default Dashboard;
