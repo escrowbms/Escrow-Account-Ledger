@@ -2,13 +2,14 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAdmin } from '../contexts/AdminContext';
 import { toast } from 'react-hot-toast';
-import { Shield, Key, Mail, Lock } from 'lucide-react';
+import { Shield, Key, Mail, Lock, Eye, EyeOff } from 'lucide-react';
 
 const ADMIN_REMEMBER_ME_KEY = 'escrow_admin_remember_me';
 
 const AdminLogin = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [lockoutUntil, setLockoutUntil] = useState<number | null>(null);
@@ -115,18 +116,29 @@ const AdminLogin = () => {
           <div className="space-y-2">
             <label className="text-xs font-bold text-slate-500 uppercase tracking-widest block mb-1">Security Password</label>
             <div className="relative">
-              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400">
+              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
                 <Lock className="w-4 h-4" />
               </span>
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
                 placeholder="••••••••"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 disabled={!!isLocked}
-                className="w-full h-12 pl-11 pr-4 bg-slate-50 border border-slate-200 text-slate-900 rounded-xl placeholder:text-slate-400 text-sm font-semibold focus:border-blue-600 focus:bg-white focus:ring-1 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-50"
+                className="w-full h-12 pl-11 pr-12 bg-slate-50 border border-slate-200 text-slate-900 rounded-xl placeholder:text-slate-400 text-sm font-semibold focus:border-blue-600 focus:bg-white focus:ring-1 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-50"
                 required
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword(prev => !prev)}
+                onMouseDown={(e) => e.preventDefault()}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                title={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-3.5 top-1/2 -translate-y-1/2 z-10 bg-transparent p-0 text-slate-400 hover:text-slate-600 transition-colors focus:outline-none"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
           </div>
 
