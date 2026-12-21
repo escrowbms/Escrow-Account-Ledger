@@ -91,6 +91,8 @@ const TransactionReport = () => {
 
     if (selectedPartyId !== 'all') {
       q = q.eq('party_id', selectedPartyId);
+    } else if (isLofferUser) {
+      q = q.eq('parties.system_type', 'normal');
     }
     if (tnsTypeFilter === 'CR') {
       q = q.gt('credit', 0);
@@ -140,7 +142,10 @@ const TransactionReport = () => {
     else setRefreshing(true);
 
     try {
-      const pageQ = buildFilteredQuery('*, parties(party_name, system_type, status, sr_no)', { count: 'exact' });
+      const pageSelect = isLofferUser && selectedPartyId === 'all'
+        ? '*, parties!inner(party_name, system_type, status, sr_no)'
+        : '*, parties(party_name, system_type, status, sr_no)';
+      const pageQ = buildFilteredQuery(pageSelect, { count: 'exact' });
       if (!pageQ) return;
 
       // 1. Fetch current page transactions & count
@@ -196,9 +201,12 @@ const TransactionReport = () => {
       setTransactions(processedTns);
 
       // 3. Fetch stats aggregates only when filters change or manually refreshed (skip on page change)
-      const filterKey = `${user.id}|${selectedPartyId}|${tnsTypeFilter}|${statusFilter}|${startDate}|${endDate}|${debouncedSearch}`;
+      const filterKey = `${user.id}|${isLofferUser}|${selectedPartyId}|${tnsTypeFilter}|${statusFilter}|${startDate}|${endDate}|${debouncedSearch}`;
       if (isSilent || lastStatsFilterKeyRef.current !== filterKey) {
-        const statsQ = buildFilteredQuery('credit, debit');
+        const statsSelect = isLofferUser && selectedPartyId === 'all'
+          ? 'credit, debit, parties!inner(system_type)'
+          : 'credit, debit';
+        const statsQ = buildFilteredQuery(statsSelect);
         if (statsQ) {
           const { data: statsData, error: statsErr } = await statsQ;
           if (!statsErr && statsData) {
@@ -224,11 +232,11 @@ const TransactionReport = () => {
 
   useEffect(() => {
     fetchParties();
-  }, [user?.id]);
+  }, [user?.id, isLofferUser]);
 
   useEffect(() => {
     fetchData();
-  }, [user?.id, currentPage, selectedPartyId, tnsTypeFilter, statusFilter, startDate, endDate, debouncedSearch]);
+  }, [user?.id, isLofferUser, currentPage, selectedPartyId, tnsTypeFilter, statusFilter, startDate, endDate, debouncedSearch]);
 
   const totalPages = Math.ceil(totalEntries / ITEMS_PER_PAGE);
 

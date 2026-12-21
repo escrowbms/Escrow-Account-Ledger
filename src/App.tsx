@@ -42,6 +42,7 @@ const PartyLedger = lazyRetry(() => import('./pages/LedgerView'));
 const PartyReport = lazyRetry(() => import('./pages/PartyReport'));
 const BalanceSheet = lazyRetry(() => import('./pages/BalanceSheet'));
 const ProfitLossReport = lazyRetry(() => import('./pages/ProfitLossReport'));
+const WorkCollectionReport = lazyRetry(() => import('./pages/WorkCollectionReport'));
 const TransactionReport = lazyRetry(() => import('./pages/TransactionReport'));
 const TransferEntry = lazyRetry(() => import('./pages/TransferEntry'));
 const BackupPage = lazyRetry(() => import('./pages/BackupPage'));
@@ -179,6 +180,14 @@ const AppContent = () => {
               element={
                 <ProtectedRoute>
                   <ProfitLossReport />
+                </ProtectedRoute>
+              } 
+            />
+            <Route 
+              path="/reports/work-receive" 
+              element={
+                <ProtectedRoute>
+                  <WorkCollectionReport />
                 </ProtectedRoute>
               } 
             />

@@ -18,7 +18,8 @@ import {
   Moon,
   Download,
   Cloud,
-  RefreshCw
+  RefreshCw,
+  TrendingUp
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -96,7 +97,10 @@ const Navbar = () => {
       subItems: [
         { name: 'Final Balance', icon: <FileText className="w-4 h-4" />, path: '/reports/balance' },
         { name: 'Profit/Loss Report', icon: <BarChart3 className="w-4 h-4" />, path: '/reports/profit-loss' },
-        { name: 'Transaction Report', icon: <FileText className="w-4 h-4" />, path: '/reports/transactions' }
+        { name: 'Transaction Report', icon: <FileText className="w-4 h-4" />, path: '/reports/transactions' },
+        ...(isLofferUser
+          ? [{ name: 'Work & Receive', icon: <TrendingUp className="w-4 h-4" />, path: '/reports/work-receive' }]
+          : [])
       ]
     },
   ];
