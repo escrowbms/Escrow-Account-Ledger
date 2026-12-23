@@ -25,6 +25,13 @@ interface PartyBalance {
   balance: number;
 }
 
+const sortPartiesByBalanceDesc = (a: PartyBalance, b: PartyBalance) => {
+  const absA = Math.abs(a.balance);
+  const absB = Math.abs(b.balance);
+  if (absA === absB) return a.party_name.localeCompare(b.party_name);
+  return absB - absA;
+};
+
 const BalanceSheet = () => {
   const { user, isRegularUser } = useAuth();
   const isLofferUser = isRegularUser;
@@ -32,7 +39,8 @@ const BalanceSheet = () => {
   const [parties, setParties] = useState<PartyBalance[]>(() => {
     try {
       const cached = localStorage.getItem('cached_balance_sheet');
-      return cached ? JSON.parse(cached) : [];
+      const parsed: PartyBalance[] = cached ? JSON.parse(cached) : [];
+      return Array.isArray(parsed) ? [...parsed].sort(sortPartiesByBalanceDesc) : [];
     } catch {
       return [];
     }
@@ -105,14 +113,8 @@ const BalanceSheet = () => {
         };
       });
 
-      // Sort by sr_no or name for consistent display
-      // Sort by absolute balance amount ascending (smallest to largest)
-      mappedParties.sort((a, b) => {
-      const absA = Math.abs(a.balance);
-      const absB = Math.abs(b.balance);
-       if (absA === absB) return a.party_name.localeCompare(b.party_name);
-                   return absA - absB;
-                          });
+      // Sort by absolute balance amount descending (largest to smallest)
+      mappedParties.sort(sortPartiesByBalanceDesc);
 
 
       setParties(isLofferUser ? mappedParties.filter(p => p.system_type === 'normal') : mappedParties);
@@ -132,13 +134,15 @@ const BalanceSheet = () => {
     fetchData();
   }, [user?.id]);
 
-  // Apply search filter and zero balance filter
-  const filteredParties = parties.filter(p => {
-    const matchesSearch = p.party_name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-                          p.sr_no.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesZero = showZeroBalances ? true : p.balance !== 0;
-    return matchesSearch && matchesZero;
-  });
+  // Apply search filter and zero balance filter, keeping descending amount order
+  const filteredParties = parties
+    .filter(p => {
+      const matchesSearch = p.party_name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+                            p.sr_no.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesZero = showZeroBalances ? true : p.balance !== 0;
+      return matchesSearch && matchesZero;
+    })
+    .sort(sortPartiesByBalanceDesc);
 
   // Separate Credit (jama / dena) and Debit (name / lena)
   // Positive balances are Credit (jama / dena)
