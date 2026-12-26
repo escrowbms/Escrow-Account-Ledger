@@ -41,6 +41,71 @@ import { WhatsAppReportModal } from '../components/ledger/WhatsAppReportModal';
 import { useLedgerTransactions, type Party } from '../hooks/useLedgerTransactions';
 
 const ITEMS_PER_PAGE = 20;
+const HIDDEN_REALTIME_DISCONNECT_MS = 15000;
+const IDLE_REALTIME_DISCONNECT_MS = 5 * 60 * 1000;
+
+/**
+ * Manages a Realtime subscription so it pauses after hidden/idle periods and
+ * resyncs + reconnects when the user returns or interacts.
+ */
+const attachIdleAwareRealtime = ({
+  subscribe,
+  disconnect,
+  onReconnect
+}: {
+  subscribe: () => void;
+  disconnect: () => void;
+  onReconnect: () => void;
+}) => {
+  let hiddenTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let isPaused = false;
+
+  const pauseRealtime = () => {
+    if (!isPaused) {
+      disconnect();
+      isPaused = true;
+    }
+  };
+
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (isPaused) {
+      isPaused = false;
+      onReconnect();
+      subscribe();
+    }
+    idleTimer = setTimeout(pauseRealtime, IDLE_REALTIME_DISCONNECT_MS);
+  };
+
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      if (hiddenTimer) clearTimeout(hiddenTimer);
+      hiddenTimer = setTimeout(pauseRealtime, HIDDEN_REALTIME_DISCONNECT_MS);
+    } else {
+      if (hiddenTimer) {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = null;
+      }
+      resetIdleTimer();
+    }
+  };
+
+  subscribe();
+  idleTimer = setTimeout(pauseRealtime, IDLE_REALTIME_DISCONNECT_MS);
+
+  const interactionEvents = ['pointerdown', 'keydown', 'touchstart'] as const;
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  interactionEvents.forEach(evt => window.addEventListener(evt, resetIdleTimer, { passive: true }));
+
+  return () => {
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    interactionEvents.forEach(evt => window.removeEventListener(evt, resetIdleTimer));
+    if (hiddenTimer) clearTimeout(hiddenTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    disconnect();
+  };
+};
 
 const formatTime = (dateStr?: string) => {
   if (!dateStr) return '-';
@@ -314,8 +379,6 @@ const LedgerView = () => {
 
     let partiesChannel: ReturnType<typeof supabase.channel> | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    let hiddenDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let disconnectedWhileHidden = false;
 
     const subscribeParties = () => {
       if (!authUser?.id || partiesChannel) return;
@@ -330,32 +393,20 @@ const LedgerView = () => {
         .subscribe();
     };
 
-    subscribeParties();
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
-        hiddenDisconnectTimer = setTimeout(() => {
-          if (partiesChannel) {
-            supabase.removeChannel(partiesChannel);
-            partiesChannel = null;
-            disconnectedWhileHidden = true;
-          }
-        }, 15000);
-      } else {
-        if (hiddenDisconnectTimer) {
-          clearTimeout(hiddenDisconnectTimer);
-          hiddenDisconnectTimer = null;
-        }
-        if (disconnectedWhileHidden) {
-          disconnectedWhileHidden = false;
-          fetchParties();
-          subscribeParties();
-        }
+    const disconnectParties = () => {
+      if (partiesChannel) {
+        supabase.removeChannel(partiesChannel);
+        partiesChannel = null;
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const detachRealtime = authUser?.id
+      ? attachIdleAwareRealtime({
+          subscribe: subscribeParties,
+          disconnect: disconnectParties,
+          onReconnect: fetchParties
+        })
+      : () => {};
 
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
@@ -369,10 +420,8 @@ const LedgerView = () => {
     
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (debounceTimer) clearTimeout(debounceTimer);
-      if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
-      if (partiesChannel) supabase.removeChannel(partiesChannel);
+      detachRealtime();
     };
   }, [authUser?.id]);
 
@@ -434,10 +483,11 @@ const LedgerView = () => {
       linkedSearchRef.current?.focus();
     }, 50);
 
+    // Archived (finalized) transactions are immutable in DB, so skip opening a live Realtime channel
+    if (isOldRecordsView) return;
+
     let channel: ReturnType<typeof supabase.channel> | null = null;
     let refetchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-    let hiddenDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let disconnectedWhileHidden = false;
 
     const subscribeTransactions = () => {
       if (channel) return;
@@ -487,38 +537,22 @@ const LedgerView = () => {
         .subscribe();
     };
 
-    subscribeTransactions();
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
-        hiddenDisconnectTimer = setTimeout(() => {
-          if (channel) {
-            supabase.removeChannel(channel);
-            channel = null;
-            disconnectedWhileHidden = true;
-          }
-        }, 15000);
-      } else {
-        if (hiddenDisconnectTimer) {
-          clearTimeout(hiddenDisconnectTimer);
-          hiddenDisconnectTimer = null;
-        }
-        if (disconnectedWhileHidden) {
-          disconnectedWhileHidden = false;
-          fetchTransactions(partyId, isOldRecordsViewRef.current, true);
-          subscribeTransactions();
-        }
+    const disconnectTransactions = () => {
+      if (channel) {
+        supabase.removeChannel(channel);
+        channel = null;
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const detachRealtime = attachIdleAwareRealtime({
+      subscribe: subscribeTransactions,
+      disconnect: disconnectTransactions,
+      onReconnect: () => fetchTransactions(partyId, isOldRecordsViewRef.current, true)
+    });
     
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (refetchDebounceTimer) clearTimeout(refetchDebounceTimer);
-      if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
-      if (channel) supabase.removeChannel(channel); 
+      detachRealtime();
     };
   }, [selectedParty?.id, isOldRecordsView]);
 
