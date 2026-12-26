@@ -1,13 +1,28 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Settings, PlusCircle, Database, BarChart3, TrendingUp, Users, Activity, AlertCircle, Cloud } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 import { GlobalLoader } from '../components/ui/GlobalLoader';
 import { autoBackupService, type AutoBackupConfig } from '../services/autoBackupService';
+
+interface PartyLatestTxn {
+  balance: number;
+}
+
+interface DashboardPartyRow {
+  id: string;
+  monday_final: boolean | string | null;
+  system_type: string | null;
+  transactions: PartyLatestTxn[] | null;
+}
+
 const Dashboard = () => {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const navigate = useNavigate();
+  const lastFetchedAtRef = useRef<number>(0);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
   const [autoConfig, setAutoConfig] = useState<AutoBackupConfig | null>(() => 
     user ? autoBackupService.getConfig(user.id) : null
   );
@@ -55,42 +70,69 @@ const Dashboard = () => {
     }
   });
   useEffect(() => {
-    if (!user) return;
+    if (profile) {
+      const name = profile.company_name || profile.full_name || user?.user_metadata?.full_name || 'Valued User';
+      setCompanyName(name);
+      try {
+        localStorage.setItem('cached_dashboard_company', name);
+      } catch {
+        // ignore localStorage quota errors
+      }
+    }
+  }, [profile, user?.user_metadata?.full_name]);
+
+  useEffect(() => {
+    if (!user?.id) return;
     let mounted = true;
     const fetchDashboardData = async () => {
       try {
+        lastFetchedAtRef.current = Date.now();
         const today = new Date();
         today.setHours(0, 0, 0, 0);
-        // Fetch all 4 distinct datasets in parallel to optimize initial reload load time!
-        const [profileRes, partiesRes, todayTnsRes, allTnsRes] = await Promise.all([
-          supabase
-            .from('profiles')
-            .select('full_name, company_name')
-            .eq('id', user.id)
-            .single(),
+
+        const activeProfile = profileRef.current;
+        const profilePromise = activeProfile
+          ? Promise.resolve({ data: activeProfile, error: null })
+          : supabase
+              .from('profiles')
+              .select('full_name, company_name')
+              .eq('id', user.id)
+              .maybeSingle();
+
+        // Fetch profile (only if not yet loaded), each party's single latest balance, and today's transactions
+        const [profileRes, partiesRes, todayTnsRes] = await Promise.all([
+          profilePromise,
           supabase
             .from('parties')
-            .select('id, monday_final, system_type')
-            .eq('user_id', user.id),
+            .select(`
+              id,
+              monday_final,
+              system_type,
+              transactions (
+                balance,
+                transaction_date,
+                created_at
+              )
+            `)
+            .eq('user_id', user.id)
+            .order('transaction_date', { foreignTable: 'transactions', ascending: false })
+            .order('created_at', { foreignTable: 'transactions', ascending: false })
+            .limit(1, { foreignTable: 'transactions' }),
           supabase
             .from('transactions')
-            .select('credit, debit, transaction_date')
+            .select('credit, debit')
             .eq('user_id', user.id)
-            .gte('transaction_date', today.toISOString()),
-          supabase
-            .from('transactions')
-            .select('party_id, balance, transaction_date, parties(system_type)')
-            .eq('user_id', user.id)
-            .order('transaction_date', { ascending: false })
+            .gte('transaction_date', today.toISOString())
         ]);
+
         if (profileRes.error) throw profileRes.error;
         if (partiesRes.error) throw partiesRes.error;
         if (todayTnsRes.error) throw todayTnsRes.error;
-        if (allTnsRes.error) throw allTnsRes.error;
+
         const profileData = profileRes.data;
-        const partiesData = partiesRes.data;
+        const partiesData = (partiesRes.data || []) as DashboardPartyRow[];
         const todayTns = todayTnsRes.data;
-        const allTns = allTnsRes.data;
+
         if (mounted && profileData) {
           const name = profileData.company_name || profileData.full_name || user.user_metadata?.full_name || 'Valued User';
           setCompanyName(name);
@@ -100,22 +142,30 @@ const Dashboard = () => {
             // ignore localStorage quota errors
           }
         }
-        const totalParties = partiesData?.length || 0;
-        const pendingFinals = partiesData?.filter(p => p.monday_final !== true && p.monday_final !== 'true' && p.system_type === 'normal').length || 0;
+
+        const totalParties = partiesData.length;
+        const pendingFinals = partiesData.filter(
+          p => p.monday_final !== true && String(p.monday_final) !== 'true' && p.system_type === 'normal'
+        ).length;
         const todayEntries = todayTns?.length || 0;
         const todayVolume = Math.round(todayTns?.reduce((sum, t) => sum + Math.max(t.credit, t.debit), 0) || 0);
-        // Calculate Commission (Balance of the commission system party)
-        const commissionParty = allTns?.find((t: any) => t.parties?.system_type === 'commission');
-        const totalCommission = commissionParty ? Math.round(commissionParty.balance) : 0;
-        // Calculate Overall Balance
-        const latestBalances = new Map();
-        allTns?.forEach(t => {
-          if (!latestBalances.has(t.party_id)) {
-            latestBalances.set(t.party_id, t.balance);
+
+        // Calculate Commission from the commission system party's latest transaction
+        const commissionParty = partiesData.find(p => p.system_type === 'commission');
+        const commissionTns = commissionParty?.transactions;
+        const totalCommission = commissionTns && commissionTns.length > 0
+          ? Math.round(Number(commissionTns[0].balance) || 0)
+          : 0;
+
+        // Calculate Overall Balance from each party's latest transaction balance
+        let totalBalance = 0;
+        partiesData.forEach(p => {
+          const tns = p.transactions;
+          if (tns && tns.length > 0) {
+            totalBalance += Number(tns[0].balance) || 0;
           }
         });
-        let totalBalance = 0;
-        latestBalances.forEach(bal => totalBalance += bal);
+
         if (mounted) {
           const newStats = {
             totalParties,
@@ -138,21 +188,23 @@ const Dashboard = () => {
         if (mounted) setLoading(false);
       }
     };
+
     fetchDashboardData();
-    // Subscribe to real-time changes for automatic dashboard updates
-    const dashboardChannel = supabase.channel('dashboard-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions', filter: `user_id=eq.${user.id}` }, () => {
+
+    // Refresh quietly only when returning to this tab after > 20s (avoids persistent idle WebSocket heartbeats)
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchedAtRef.current > 20000) {
         fetchDashboardData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'parties', filter: `user_id=eq.${user.id}` }, () => {
-        fetchDashboardData();
-      })
-      .subscribe();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     return () => { 
       mounted = false; 
-      supabase.removeChannel(dashboardChannel);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [user]);
+  }, [user?.id]);
   const stats = [
     { name: 'Total Parties', value: (statsData?.totalParties ?? 0).toString(), icon: <Users className="w-5 h-5" />, color: 'blue' },
     { name: 'Today Entries', value: (statsData?.todayEntries ?? 0).toString(), icon: <Activity className="w-5 h-5" />, color: 'green' },
